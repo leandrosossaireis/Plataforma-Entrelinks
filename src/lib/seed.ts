@@ -1,3 +1,4 @@
+import { hashUserPassword } from './crypto';
 import {
   Course,
   Department,
@@ -7,7 +8,9 @@ import {
   UserProfile,
 } from '../types/domain';
 
-export interface LocalDatabaseState {
+export interface EncryptedVaultDatabase {
+  vaultRevision: number;
+  updatedAt: string;
   departments: Department[];
   profiles: (UserProfile & { passwordHash: string })[];
   invites: Invite[];
@@ -16,8 +19,14 @@ export interface LocalDatabaseState {
   questionSubmissions: QuestionSubmissionRecord[];
 }
 
-export function createInitialSeedState(): LocalDatabaseState {
-  const now = new Date().toISOString();
+export async function createInitialSeedState(): Promise<EncryptedVaultDatabase> {
+  const now = '2026-12-23T17:00:00.000Z';
+
+  const [adminHash, lucasHash, marianaHash] = await Promise.all([
+    hashUserPassword('admin@entrelinks.com.br', 'admin123'),
+    hashUserPassword('lucas@entrelinks.com.br', '123456'),
+    hashUserPassword('mariana@entrelinks.com.br', '123456'),
+  ]);
 
   const departments: Department[] = [
     {
@@ -60,7 +69,7 @@ export function createInitialSeedState(): LocalDatabaseState {
       jobTitle: 'Administrador da Plataforma',
       active: true,
       createdAt: now,
-      passwordHash: 'admin123',
+      passwordHash: adminHash,
     },
     {
       id: 'user-lucas',
@@ -71,7 +80,7 @@ export function createInitialSeedState(): LocalDatabaseState {
       jobTitle: 'Consultor Comercial',
       active: true,
       createdAt: now,
-      passwordHash: '123456',
+      passwordHash: lucasHash,
     },
     {
       id: 'user-mariana',
@@ -82,7 +91,7 @@ export function createInitialSeedState(): LocalDatabaseState {
       jobTitle: 'Analista de Suporte N2',
       active: true,
       createdAt: now,
-      passwordHash: '123456',
+      passwordHash: marianaHash,
     },
   ];
 
@@ -95,7 +104,7 @@ export function createInitialSeedState(): LocalDatabaseState {
       role: 'employee',
       departmentId: 'dept-operacoes',
       jobTitle: 'Analista de Operações',
-      maxUses: 10,
+      maxUses: 25,
       usesCount: 0,
       active: true,
       createdAt: now,
@@ -144,7 +153,7 @@ Nossa operação é guiada por três pilares inegociáveis: **clareza na comunic
                 {
                   id: 'att-onb-1',
                   lessonId: 'les-onb-1',
-                  title: 'Manual de Cultura e Boas Práticas Entrelinks (Guia Rápido)',
+                  title: 'Manual de Cultura e Boas Práticas Entrelinks (PDF)',
                   fileUrl: 'https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf',
                   fileSize: '132 KB',
                 },
@@ -457,6 +466,8 @@ Uma venda bem feita começa por mapear expectativas reais e restrições técnic
   ];
 
   return {
+    vaultRevision: 1,
+    updatedAt: now,
     departments,
     profiles,
     invites,

@@ -3,7 +3,8 @@ import {
   KeyRound,
   LogIn,
   UserPlus,
-  Database,
+  Github,
+  Lock,
   CheckCircle2,
   AlertCircle,
   Sparkles,
@@ -15,22 +16,19 @@ import { RegistrationCheckResult, UserProfile } from '../types/domain';
 interface AuthScreenProps {
   initialInviteCode?: string;
   onAuthenticated: (user: UserProfile) => void;
-  onOpenSupabaseModal: () => void;
+  onOpenGitHubModal: () => void;
 }
 
 export const AuthScreen: React.FC<AuthScreenProps> = ({
   initialInviteCode,
   onAuthenticated,
-  onOpenSupabaseModal,
+  onOpenGitHubModal,
 }) => {
-  const mode = dataService.getMode();
   const [tab, setTab] = useState<'login' | 'invite'>(initialInviteCode ? 'invite' : 'login');
 
-  // Login state
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
 
-  // Invite / Registration state
   const [inviteCode, setInviteCode] = useState(initialInviteCode || '');
   const [inviteInfo, setInviteInfo] = useState<RegistrationCheckResult | null>(null);
   const [fullName, setFullName] = useState('');
@@ -39,14 +37,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
 
   useEffect(() => {
     if (tab === 'invite') {
       validateCurrentCode(inviteCode);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab, mode]);
+  }, [tab]);
 
   const validateCurrentCode = async (codeToTest: string) => {
     try {
@@ -66,7 +63,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
-    setNotice('');
     setLoading(true);
     try {
       const user = await dataService.signIn(email, password);
@@ -81,7 +77,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
-    setNotice('');
     setLoading(true);
     try {
       const user = await dataService.signUpWithInvite({
@@ -92,14 +87,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       });
       onAuthenticated(user);
     } catch (err: any) {
-      const msg = err?.message || 'Não foi possível concluir o cadastro.';
-      if (msg.includes('Conta criada!')) {
-        setNotice(msg);
-        setTab('login');
-        setEmail(regEmail);
-      } else {
-        setError(msg);
-      }
+      setError(err?.message || 'Não foi possível concluir o cadastro.');
     } finally {
       setLoading(false);
     }
@@ -109,7 +97,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     setError('');
     setLoading(true);
     try {
-      const user = await dataService.quickLocalLogin(demoEmail);
+      const user = await dataService.quickDemoLogin(demoEmail);
       onAuthenticated(user);
     } catch (err: any) {
       setError(err?.message || 'Erro no acesso rápido.');
@@ -120,7 +108,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col justify-between relative overflow-hidden">
-      {/* Background subtle grid glow */}
       <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-cyan-900/20 via-slate-950 to-slate-950" />
 
       <header className="relative z-10 mx-auto flex w-full max-w-6xl items-center justify-between px-6 py-5">
@@ -137,15 +124,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         </div>
 
         <button
-          onClick={onOpenSupabaseModal}
-          className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-medium transition ${
-            mode === 'supabase'
-              ? 'border-emerald-500/30 bg-emerald-950/30 text-emerald-300 hover:bg-emerald-950/50'
-              : 'border-slate-800 bg-slate-900/80 text-slate-300 hover:border-cyan-500/40 hover:text-white'
-          }`}
+          onClick={onOpenGitHubModal}
+          className="inline-flex items-center gap-2 rounded-xl border border-slate-800 bg-slate-900/80 px-3.5 py-2 text-xs font-medium text-slate-300 hover:border-cyan-500/40 hover:text-white transition"
         >
-          <Database className="h-3.5 w-3.5" />
-          {mode === 'supabase' ? 'Supabase Conectado' : 'Conectar Supabase'}
+          <Github className="h-3.5 w-3.5 text-cyan-400" />
+          <Lock className="h-3 w-3 text-emerald-400" />
+          Cofre GitHub AES-256
         </button>
       </header>
 
@@ -154,7 +138,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           <div className="mb-6">
             <h1 className="text-xl font-bold text-white">Acesso à Plataforma</h1>
             <p className="mt-1 text-xs text-slate-400">
-              Ambiente interno de treinamentos, atividades e acompanhamento por setor.
+              Ambiente corporativo com banco JS criptografado (AES-256-GCM) integrado ao GitHub.
             </p>
           </div>
 
@@ -190,13 +174,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               Ativar Convite
             </button>
           </div>
-
-          {notice && (
-            <div className="mb-4 rounded-xl border border-emerald-500/30 bg-emerald-950/30 p-3 text-xs text-emerald-200 flex items-start gap-2">
-              <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" />
-              <span>{notice}</span>
-            </div>
-          )}
 
           {error && (
             <div className="mb-4 rounded-xl border border-rose-500/30 bg-rose-950/30 p-3 text-xs text-rose-200 flex items-start gap-2">
@@ -238,7 +215,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 disabled={loading}
                 className="w-full rounded-xl bg-gradient-to-r from-cyan-500 to-indigo-500 py-2.5 text-sm font-semibold text-slate-950 hover:from-cyan-400 hover:to-indigo-400 transition disabled:opacity-50"
               >
-                {loading ? 'Autenticando...' : 'Entrar na Plataforma'}
+                {loading ? 'Descriptografando...' : 'Entrar na Plataforma'}
               </button>
             </form>
           ) : (
@@ -279,12 +256,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                       : 'border-amber-500/30 bg-amber-950/20 text-amber-200'
                   }`}
                 >
-                  {inviteInfo.isFirstAdmin ? (
-                    <p className="font-medium">
-                      Primeiro cadastro detectado: sua conta será criada automaticamente como{' '}
-                      <strong>Administrador Geral</strong>.
-                    </p>
-                  ) : inviteInfo.canRegister ? (
+                  {inviteInfo.canRegister ? (
                     <div className="space-y-1">
                       <div className="font-semibold text-cyan-300 flex items-center gap-1.5">
                         <CheckCircle2 className="h-3.5 w-3.5" />
@@ -356,43 +328,41 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 disabled={loading || Boolean(inviteInfo && !inviteInfo.canRegister)}
                 className="w-full rounded-xl bg-gradient-to-r from-cyan-500 to-indigo-500 py-2.5 text-sm font-semibold text-slate-950 hover:from-cyan-400 hover:to-indigo-400 transition disabled:opacity-40"
               >
-                {loading ? 'Criando cadastro...' : 'Concluir Cadastro e Entrar'}
+                {loading ? 'Gravando no Cofre...' : 'Concluir Cadastro e Entrar'}
               </button>
             </form>
           )}
 
-          {mode === 'local' && (
-            <div className="mt-6 pt-5 border-t border-slate-800/80">
-              <div className="flex items-center justify-between mb-2.5">
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-cyan-400 flex items-center gap-1.5">
-                  <Sparkles className="h-3.5 w-3.5" />
-                  Acesso Rápido (Modo Local)
-                </span>
-                <span className="text-[11px] text-slate-500">Convite demo: ENTRELINKS-2026</span>
-              </div>
-              <div className="grid grid-cols-1 gap-2">
-                {dataService.getLocalDemoAccounts().map((acc) => (
-                  <button
-                    key={acc.email}
-                    type="button"
-                    onClick={() => handleQuickDemo(acc.email)}
-                    className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950/70 px-3.5 py-2 text-left hover:border-cyan-500/40 hover:bg-slate-900 transition"
-                  >
-                    <div>
-                      <div className="text-xs font-semibold text-slate-200">{acc.label}</div>
-                      <div className="text-[11px] text-slate-400">{acc.role}</div>
-                    </div>
-                    <span className="text-[11px] font-mono text-cyan-400">Entrar →</span>
-                  </button>
-                ))}
-              </div>
+          <div className="mt-6 pt-5 border-t border-slate-800/80">
+            <div className="flex items-center justify-between mb-2.5">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-cyan-400 flex items-center gap-1.5">
+                <Sparkles className="h-3.5 w-3.5" />
+                Perfis Pré-Cadastrados
+              </span>
+              <span className="text-[11px] text-slate-500">Convite: ENTRELINKS-2026</span>
             </div>
-          )}
+            <div className="grid grid-cols-1 gap-2">
+              {dataService.getDemoAccounts().map((acc) => (
+                <button
+                  key={acc.email}
+                  type="button"
+                  onClick={() => handleQuickDemo(acc.email)}
+                  className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950/70 px-3.5 py-2 text-left hover:border-cyan-500/40 hover:bg-slate-900 transition"
+                >
+                  <div>
+                    <div className="text-xs font-semibold text-slate-200">{acc.label}</div>
+                    <div className="text-[11px] text-slate-400">{acc.role}</div>
+                  </div>
+                  <span className="text-[11px] font-mono text-cyan-400">Entrar →</span>
+                </button>
+              ))}
+            </div>
+          </div>
         </div>
       </main>
 
       <footer className="relative z-10 py-4 text-center text-xs text-slate-600">
-        Entrelinks • Plataforma Interna de Treinamento e Desenvolvimento
+        Entrelinks • Plataforma Corporativa Criptografada (GitHub Pages + AES-256-GCM)
       </footer>
     </div>
   );

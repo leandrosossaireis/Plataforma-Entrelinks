@@ -1,17 +1,19 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
-  Database,
+  Github,
+  Lock,
   LogOut,
   Shield,
   GraduationCap,
   RefreshCw,
+  Share2,
 } from 'lucide-react';
 import { AppSnapshot, UserProfile } from './types/domain';
 import { dataService } from './services/dataService';
 import { AuthScreen } from './components/AuthScreen';
 import { EmployeeWorkspace } from './components/EmployeeWorkspace';
 import { AdminWorkspace } from './components/AdminWorkspace';
-import { SupabaseConfigModal } from './components/SupabaseConfigModal';
+import { GitHubSyncModal } from './components/GitHubSyncModal';
 
 function parseInviteFromHash(): string | undefined {
   const hash = window.location.hash || '';
@@ -24,7 +26,7 @@ export const App: React.FC = () => {
   const [snapshot, setSnapshot] = useState<AppSnapshot | null>(null);
   const [booting, setBooting] = useState(true);
   const [adminViewMode, setAdminViewMode] = useState<'admin' | 'student'>('admin');
-  const [supabaseModalOpen, setSupabaseModalOpen] = useState(false);
+  const [githubModalOpen, setGithubModalOpen] = useState(false);
   const [inviteFromUrl, setInviteFromUrl] = useState<string | undefined>(() =>
     parseInviteFromHash()
   );
@@ -38,20 +40,28 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 
-  const refreshData = useCallback(async (activeUser?: UserProfile | null) => {
-    const targetUser = activeUser ?? user;
-    if (!targetUser) return;
-    const snap = await dataService.loadSnapshot(targetUser);
-    setSnapshot(snap);
-  }, [user]);
+  const refreshData = useCallback(
+    async (activeUser?: UserProfile | null) => {
+      const targetUser = activeUser ?? user;
+      if (!targetUser) return;
+      const snap = await dataService.loadSnapshot(targetUser);
+      setSnapshot(snap);
+    },
+    [user]
+  );
 
   const bootstrap = useCallback(async () => {
     setBooting(true);
     try {
+      // Sincroniza versão mais recente publicada no GitHub antes de abrir
+      await dataService.syncFromGitHub(false).catch(() => {});
       const current = await dataService.getCurrentUser();
       setUser(current);
       if (current) {
         setAdminViewMode(current.role === 'admin' ? 'admin' : 'student');
+        if (current.role === 'admin') {
+          await dataService.syncFromGitHub(true).catch(() => {});
+        }
         const snap = await dataService.loadSnapshot(current);
         setSnapshot(snap);
       } else {
@@ -75,6 +85,9 @@ export const App: React.FC = () => {
     }
     setUser(loggedUser);
     setAdminViewMode(loggedUser.role === 'admin' ? 'admin' : 'student');
+    if (loggedUser.role === 'admin') {
+      await dataService.syncFromGitHub(true).catch(() => {});
+    }
     const snap = await dataService.loadSnapshot(loggedUser);
     setSnapshot(snap);
   };
@@ -89,7 +102,7 @@ export const App: React.FC = () => {
     return (
       <div className="min-h-screen bg-slate-950 flex items-center justify-center text-slate-400 text-sm gap-2">
         <RefreshCw className="h-4 w-4 animate-spin text-cyan-400" />
-        Carregando Entrelinks Academy...
+        Descriptografando cofre Entrelinks Academy...
       </div>
     );
   }
@@ -100,12 +113,14 @@ export const App: React.FC = () => {
         <AuthScreen
           initialInviteCode={inviteFromUrl}
           onAuthenticated={handleAuthenticated}
-          onOpenSupabaseModal={() => setSupabaseModalOpen(true)}
+          onOpenGitHubModal={() => setGithubModalOpen(true)}
         />
-        <SupabaseConfigModal
-          open={supabaseModalOpen}
-          onClose={() => setSupabaseModalOpen(false)}
-          onChanged={bootstrap}
+        <GitHubSyncModal
+          open={githubModalOpen}
+          user={null}
+          vaultRevision={1}
+          onClose={() => setGithubModalOpen(false)}
+          onSynced={bootstrap}
         />
       </>
     );
@@ -115,7 +130,6 @@ export const App: React.FC = () => {
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
-      {/* Barra Superior Global */}
       <header className="sticky top-0 z-30 border-b border-slate-800/90 bg-slate-950/90 backdrop-blur">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-4 sm:px-6 py-3.5">
           <div className="flex items-center gap-3">
@@ -127,29 +141,41 @@ export const App: React.FC = () => {
                 <span className="text-sm sm:text-base font-bold text-white tracking-tight">
                   Entrelinks <span className="text-cyan-400">Academy</span>
                 </span>
-                <button
-                  onClick={() => setSupabaseModalOpen(true)}
-                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium transition ${
-                    snapshot.mode === 'supabase'
-                      ? 'border-emerald-500/30 bg-emerald-950/40 text-emerald-300'
-                      : 'border-slate-700 bg-slate-900 text-slate-400 hover:text-white'
-                  }`}
-                  title="Configurar conexão com banco Supabase"
-                >
-                  <Database className="h-3 w-3" />
-                  {snapshot.mode === 'supabase' ? 'Supabase Cloud' : 'Modo Local'}
-                </button>
+                <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-950/30 px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-300">
+                  <Lock className="h-2.5 w-2.5" />
+                  AES-256 • Rev #{snapshot.vaultRevision}
+                </span>
               </div>
               <p className="text-[11px] text-slate-400 hidden sm:block">
                 {user.role === 'admin'
-                  ? 'Gestão de Treinamentos e Desempenho'
+                  ? 'Gestão Corporativa 100% GitHub'
                   : `Setor: ${userDept?.name || 'Geral'}`}
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-3">
-            {/* Alternador de Visão para Administradores */}
+          <div className="flex items-center gap-2.5">
+            <button
+              onClick={() => setGithubModalOpen(true)}
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+                user.role === 'admin'
+                  ? 'border-cyan-500/40 bg-cyan-500/10 text-cyan-300 hover:bg-cyan-500/20'
+                  : 'border-slate-700 bg-slate-900 text-slate-200 hover:border-cyan-500/40'
+              }`}
+            >
+              {user.role === 'admin' ? (
+                <>
+                  <Github className="h-3.5 w-3.5 text-cyan-400" />
+                  Sincronizar GitHub
+                </>
+              ) : (
+                <>
+                  <Share2 className="h-3.5 w-3.5 text-cyan-400" />
+                  Exportar / Sincronizar
+                </>
+              )}
+            </button>
+
             {user.role === 'admin' && (
               <div className="flex rounded-xl border border-slate-800 bg-slate-900 p-1">
                 <button
@@ -161,7 +187,7 @@ export const App: React.FC = () => {
                   }`}
                 >
                   <Shield className="h-3.5 w-3.5" />
-                  Painel Admin
+                  <span className="hidden sm:inline">Painel Admin</span>
                 </button>
                 <button
                   onClick={() => setAdminViewMode('student')}
@@ -172,12 +198,12 @@ export const App: React.FC = () => {
                   }`}
                 >
                   <GraduationCap className="h-3.5 w-3.5" />
-                  Visão Aluno
+                  <span className="hidden sm:inline">Visão Aluno</span>
                 </button>
               </div>
             )}
 
-            <div className="hidden md:block text-right">
+            <div className="hidden lg:block text-right pl-1">
               <div className="text-xs font-semibold text-white">{user.fullName}</div>
               <div className="text-[11px] text-slate-400">
                 {user.jobTitle || (user.role === 'admin' ? 'Administrador' : 'Colaborador')}
@@ -190,13 +216,11 @@ export const App: React.FC = () => {
               title="Sair da conta"
             >
               <LogOut className="h-4 w-4" />
-              <span className="hidden sm:inline">Sair</span>
             </button>
           </div>
         </div>
       </header>
 
-      {/* Área Principal */}
       <main className="flex-1">
         {user.role === 'admin' && adminViewMode === 'admin' ? (
           <AdminWorkspace
@@ -213,10 +237,12 @@ export const App: React.FC = () => {
         )}
       </main>
 
-      <SupabaseConfigModal
-        open={supabaseModalOpen}
-        onClose={() => setSupabaseModalOpen(false)}
-        onChanged={bootstrap}
+      <GitHubSyncModal
+        open={githubModalOpen}
+        user={user}
+        vaultRevision={snapshot.vaultRevision}
+        onClose={() => setGithubModalOpen(false)}
+        onSynced={() => refreshData(user)}
       />
     </div>
   );

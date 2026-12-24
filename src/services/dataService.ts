@@ -1,19 +1,17 @@
-import { getSupabaseClient } from '../lib/supabase';
-import { createInitialSeedState, LocalDatabaseState } from '../lib/seed';
+import { decryptPayload, encryptPayload, hashUserPassword } from '../lib/crypto';
+import { createInitialSeedState, EncryptedVaultDatabase } from '../lib/seed';
+import { githubVault } from './githubVault';
 import { formatFileSize } from '../utils/media';
 import {
   AppSnapshot,
   BatchSubmissionOutcome,
   BatchSubmissionResultItem,
-  Course,
-  CourseModule,
   Department,
+  EmployeeSyncPacket,
   Invite,
   Lesson,
-  LessonAttachment,
   LessonDraftAnswers,
   LessonProgressRecord,
-  Question,
   QuestionOption,
   QuestionSubmissionRecord,
   QuestionType,
@@ -22,8 +20,11 @@ import {
   UserRole,
 } from '../types/domain';
 
-const LOCAL_DB_KEY = 'entrelinks_academy_local_db_v1';
-const LOCAL_SESSION_KEY = 'entrelinks_academy_local_session_v1';
+const ENCRYPTED_VAULT_STORAGE_KEY = 'entrelinks_encrypted_vault_v2';
+const SESSION_USER_KEY = 'entrelinks_session_uid_v2';
+const LAST_SYNC_KEY = 'entrelinks_last_gh_sync_v2';
+
+let memoryVaultCache: EncryptedVaultDatabase | null = null;
 
 function uid(prefix = 'id'): string {
   if (typeof crypto !== 'undefined' && crypto.randomUUID) {
@@ -41,24 +42,6 @@ function generateInviteCode(): string {
   return `ELK-${part}`;
 }
 
-function readLocalDb(): LocalDatabaseState {
-  try {
-    const raw = localStorage.getItem(LOCAL_DB_KEY);
-    if (raw) {
-      return JSON.parse(raw) as LocalDatabaseState;
-    }
-  } catch {
-    // fallback to seed
-  }
-  const seeded = createInitialSeedState();
-  localStorage.setItem(LOCAL_DB_KEY, JSON.stringify(seeded));
-  return seeded;
-}
-
-function writeLocalDb(state: LocalDatabaseState): void {
-  localStorage.setItem(LOCAL_DB_KEY, JSON.stringify(state));
-}
-
 function stripPassword(p: UserProfile & { passwordHash?: string }): UserProfile {
   const { passwordHash: _pw, ...clean } = p;
   return clean;
@@ -68,144 +51,286 @@ async function fileToDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result || ''));
-    reader.onerror = () => reject(new Error('Falha ao ler arquivo local.'));
+    reader.onerror = () => reject(new Error('Falha ao ler arquivo.'));
     reader.readAsDataURL(file);
   });
 }
 
+async function readVault(): Promise<EncryptedVaultDatabase> {
+  if (memoryVaultCache) return memoryVaultCache;
+
+  try {
+    const rawEncrypted = localStorage.getItem(ENCRYPTED_VAULT_STORAGE_KEY);
+    if (rawEncrypted && rawEncrypted.startsWith('ELK1.')) {
+      const decoded = await decryptPayload<EncryptedVaultDatabase>(rawEncrypted);
+      memoryVaultCache = decoded;
+      return decoded;
+    }
+  } catch {
+    // continua para buscar do GitHub ou seed inicial
+  }
+
+  // Tenta carregar o cofre publicado no repositório GitHub (./data/entrelinks.vault)
+  const remote = await githubVault.fetchPublishedVault();
+  if (remote) {
+    await writeVault(remote);
+    localStorage.setItem(LAST_SYNC_KEY, new Date().toISOString());
+    return remote;
+  }
+
+  const seeded = await createInitialSeedState();
+  await writeVault(seeded);
+  return seeded;
+}
+
+async function writeVault(db: EncryptedVaultDatabase): Promise<void> {
+  db.updatedAt = new Date().toISOString();
+  memoryVaultCache = db;
+  const encrypted = await encryptPayload(db);
+  localStorage.setItem(ENCRYPTED_VAULT_STORAGE_KEY, encrypted);
+}
+
+function mergeEmployeeProgressIntoDb(
+  db: EncryptedVaultDatabase,
+  packet: EmployeeSyncPacket
+): void {
+  // Se o funcionário criou conta via convite em outra máquina, garante que o perfil exista
+  if (!db.profiles.some((p) => p.id === packet.profile.id || p.email.toLowerCase() === packet.profile.email.toLowerCase())) {
+    db.profiles.push({
+      ...packet.profile,
+      passwordHash: '',
+    });
+  }
+
+  for (const incomingLp of packet.lessonProgress) {
+    const idx = db.lessonProgress.findIndex(
+      (lp) => lp.userId === incomingLp.userId && lp.lessonId === incomingLp.lessonId
+    );
+    if (idx < 0) {
+      db.lessonProgress.push(incomingLp);
+    } else {
+      const cur = db.lessonProgress[idx];
+      if (new Date(incomingLp.updatedAt).getTime() >= new Date(cur.updatedAt).getTime()) {
+        db.lessonProgress[idx] = incomingLp;
+      }
+    }
+  }
+
+  for (const incomingSub of packet.questionSubmissions) {
+    const idx = db.questionSubmissions.findIndex(
+      (s) => s.userId === incomingSub.userId && s.questionId === incomingSub.questionId
+    );
+    if (idx < 0) {
+      db.questionSubmissions.push(incomingSub);
+    } else {
+      const cur = db.questionSubmissions[idx];
+      const incomingTime = new Date(incomingSub.submittedAt).getTime();
+      const curReviewTime = cur.reviewedAt ? new Date(cur.reviewedAt).getTime() : 0;
+      // Preserva avaliação mais recente do Admin se o funcionário não reenviou depois
+      if (curReviewTime > incomingTime) {
+        continue;
+      }
+      db.questionSubmissions[idx] = incomingSub;
+    }
+  }
+}
+
 export const dataService = {
-  getMode(): 'supabase' | 'local' {
-    return getSupabaseClient() ? 'supabase' : 'local';
-  },
-
-  resetLocalDemoData(): void {
-    const seeded = createInitialSeedState();
-    writeLocalDb(seeded);
-  },
-
-  getLocalDemoAccounts(): { label: string; email: string; role: string }[] {
+  getDemoAccounts(): { label: string; email: string; role: string }[] {
     return [
-      { label: 'Admin Geral', email: 'admin@entrelinks.com.br', role: 'Painel Admin + Visão Geral' },
+      { label: 'Admin Geral', email: 'admin@entrelinks.com.br', role: 'Painel Admin + Gestão GitHub' },
       { label: 'Lucas (Comercial)', email: 'lucas@entrelinks.com.br', role: 'Funcionário • Setor Comercial' },
       { label: 'Mariana (Suporte)', email: 'mariana@entrelinks.com.br', role: 'Funcionária • Suporte Técnico' },
     ];
   },
 
+  /**
+   * Sincroniza o catálogo publicado no repositório GitHub (entrelinks.vault)
+   * e, caso seja Admin, puxa também submissões individuais de public/data/submissions/*.elk.
+   */
+  async syncFromGitHub(isAdmin = false): Promise<{ updated: boolean; revision: number }> {
+    const localDb = await readVault();
+    const remoteDb = await githubVault.fetchPublishedVault();
+    let updated = false;
+
+    if (remoteDb && (remoteDb.vaultRevision || 0) > (localDb.vaultRevision || 0)) {
+      // Atualiza catálogo, setores, convites e avaliações do Admin mantendo progresso local mais recente
+      const merged: EncryptedVaultDatabase = {
+        ...remoteDb,
+        profiles: [...remoteDb.profiles],
+        lessonProgress: [...remoteDb.lessonProgress],
+        questionSubmissions: [...remoteDb.questionSubmissions],
+      };
+
+      // Preserva perfis ou progressos locais ainda não publicados
+      for (const localProf of localDb.profiles) {
+        if (!merged.profiles.some((p) => p.id === localProf.id || p.email === localProf.email)) {
+          merged.profiles.push(localProf);
+        }
+      }
+
+      for (const lp of localDb.lessonProgress) {
+        const rIdx = merged.lessonProgress.findIndex(
+          (x) => x.userId === lp.userId && x.lessonId === lp.lessonId
+        );
+        if (rIdx < 0) {
+          merged.lessonProgress.push(lp);
+        } else if (new Date(lp.updatedAt).getTime() > new Date(merged.lessonProgress[rIdx].updatedAt).getTime()) {
+          merged.lessonProgress[rIdx] = lp;
+        }
+      }
+
+      for (const qs of localDb.questionSubmissions) {
+        const rIdx = merged.questionSubmissions.findIndex(
+          (x) => x.userId === qs.userId && x.questionId === qs.questionId
+        );
+        if (rIdx < 0) {
+          merged.questionSubmissions.push(qs);
+        } else {
+          const remoteItem = merged.questionSubmissions[rIdx];
+          const remoteReviewedAt = remoteItem.reviewedAt ? new Date(remoteItem.reviewedAt).getTime() : 0;
+          const localSubmittedAt = new Date(qs.submittedAt).getTime();
+          if (localSubmittedAt > remoteReviewedAt && localSubmittedAt > new Date(remoteItem.submittedAt).getTime()) {
+            merged.questionSubmissions[rIdx] = qs;
+          }
+        }
+      }
+
+      await writeVault(merged);
+      updated = true;
+    }
+
+    const currentDb = await readVault();
+    if (isAdmin) {
+      const packets = await githubVault.pullAllEmployeeSubmissionsFromGitHub();
+      if (packets.length > 0) {
+        for (const pkt of packets) {
+          mergeEmployeeProgressIntoDb(currentDb, pkt);
+        }
+        await writeVault(currentDb);
+        updated = true;
+      }
+    }
+
+    localStorage.setItem(LAST_SYNC_KEY, new Date().toISOString());
+    return { updated, revision: currentDb.vaultRevision };
+  },
+
+  async publishVaultToGitHub(commitMsg?: string): Promise<{ commitUrl: string; vaultRevision: number }> {
+    const db = await readVault();
+    // Antes de publicar, puxa eventuais entregas de funcionários já gravadas no repositório
+    const packets = await githubVault.pullAllEmployeeSubmissionsFromGitHub();
+    for (const pkt of packets) {
+      mergeEmployeeProgressIntoDb(db, pkt);
+    }
+
+    const res = await githubVault.pushVaultToGitHub(db, commitMsg);
+    db.vaultRevision = res.vaultRevision;
+    await writeVault(db);
+    localStorage.setItem(LAST_SYNC_KEY, new Date().toISOString());
+    return res;
+  },
+
+  async exportEncryptedVaultEnvelope(): Promise<string> {
+    const db = await readVault();
+    return encryptPayload(db);
+  },
+
+  async exportEmployeeProgressEnvelope(userId: string): Promise<{
+    filename: string;
+    envelope: string;
+  }> {
+    const db = await readVault();
+    const prof = db.profiles.find((p) => p.id === userId);
+    if (!prof) throw new Error('Perfil não encontrado.');
+
+    const packet: EmployeeSyncPacket = {
+      kind: 'entrelinks_employee_progress_v1',
+      exportedAt: new Date().toISOString(),
+      profile: stripPassword(prof),
+      lessonProgress: db.lessonProgress.filter((lp) => lp.userId === userId),
+      questionSubmissions: db.questionSubmissions.filter((qs) => qs.userId === userId),
+    };
+
+    const envelope = await encryptPayload(packet);
+    const slug = prof.fullName
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, '-');
+
+    return {
+      filename: `progresso-${slug || 'funcionario'}.elk`,
+      envelope,
+    };
+  },
+
+  async importEncryptedEnvelope(envelopeText: string): Promise<string> {
+    const decoded = await decryptPayload<any>(envelopeText);
+    const db = await readVault();
+
+    if (decoded?.kind === 'entrelinks_employee_progress_v1') {
+      const pkt = decoded as EmployeeSyncPacket;
+      mergeEmployeeProgressIntoDb(db, pkt);
+      await writeVault(db);
+      return `Progresso de ${pkt.profile.fullName} importado e validado com criptografia AES-256-GCM.`;
+    }
+
+    if (Array.isArray(decoded?.courses) && Array.isArray(decoded?.departments)) {
+      const incomingVault = decoded as EncryptedVaultDatabase;
+      await writeVault(incomingVault);
+      return `Cofre completo Entrelinks (revisão #${incomingVault.vaultRevision || 1}) carregado com sucesso.`;
+    }
+
+    throw new Error('Estrutura de pacote criptografado não reconhecida.');
+  },
+
   // ==========================================================================
-  // AUTENTICAÇÃO E SESSÃO
+  // AUTENTICAÇÃO CRIPTOGRAFADA (SHA-256 + AES-256-GCM)
   // ==========================================================================
 
   async getCurrentUser(): Promise<UserProfile | null> {
-    const sb = getSupabaseClient();
-    if (sb) {
-      const { data: sessionData } = await sb.auth.getSession();
-      const authUser = sessionData.session?.user;
-      if (!authUser) return null;
-
-      const { data: prof, error } = await sb
-        .from('profiles')
-        .select('*')
-        .eq('id', authUser.id)
-        .maybeSingle();
-
-      if (error || !prof) return null;
-      if (!prof.active) {
-        await sb.auth.signOut();
-        throw new Error('Sua conta está desativada. Contate o Administrador.');
-      }
-
-      return {
-        id: prof.id,
-        email: prof.email,
-        fullName: prof.full_name,
-        role: prof.role as UserRole,
-        departmentId: prof.department_id,
-        jobTitle: prof.job_title || '',
-        active: prof.active,
-        createdAt: prof.created_at,
-      };
-    }
-
-    const userId = localStorage.getItem(LOCAL_SESSION_KEY);
+    const userId = localStorage.getItem(SESSION_USER_KEY);
     if (!userId) return null;
-    const db = readLocalDb();
+    const db = await readVault();
     const found = db.profiles.find((p) => p.id === userId && p.active);
     return found ? stripPassword(found) : null;
   },
 
   async signIn(email: string, password: string): Promise<UserProfile> {
     const cleanEmail = email.trim().toLowerCase();
-    const sb = getSupabaseClient();
-
-    if (sb) {
-      const { data, error } = await sb.auth.signInWithPassword({
-        email: cleanEmail,
-        password,
-      });
-      if (error || !data.user) {
-        throw new Error(error?.message || 'E-mail ou senha inválidos.');
-      }
-      const profile = await this.getCurrentUser();
-      if (!profile) {
-        throw new Error('Perfil não encontrado. Verifique se o script SQL foi executado no Supabase.');
-      }
-      return profile;
+    const db = await readVault();
+    const user = db.profiles.find((p) => p.email.toLowerCase() === cleanEmail);
+    if (!user) {
+      throw new Error('E-mail ou senha incorretos.');
     }
 
-    const db = readLocalDb();
-    const user = db.profiles.find((p) => p.email.toLowerCase() === cleanEmail);
-    if (!user || user.passwordHash !== password) {
+    const inputHash = await hashUserPassword(cleanEmail, password);
+    if (user.passwordHash !== inputHash) {
       throw new Error('E-mail ou senha incorretos.');
     }
     if (!user.active) {
       throw new Error('Conta desativada pelo Administrador.');
     }
-    localStorage.setItem(LOCAL_SESSION_KEY, user.id);
+
+    localStorage.setItem(SESSION_USER_KEY, user.id);
     return stripPassword(user);
   },
 
-  async quickLocalLogin(email: string): Promise<UserProfile> {
-    const db = readLocalDb();
+  async quickDemoLogin(email: string): Promise<UserProfile> {
+    const db = await readVault();
     const user = db.profiles.find((p) => p.email.toLowerCase() === email.toLowerCase());
-    if (!user) throw new Error('Conta de demonstração não encontrada.');
-    localStorage.setItem(LOCAL_SESSION_KEY, user.id);
+    if (!user) throw new Error('Conta não encontrada.');
+    localStorage.setItem(SESSION_USER_KEY, user.id);
     return stripPassword(user);
   },
 
   async signOut(): Promise<void> {
-    const sb = getSupabaseClient();
-    if (sb) {
-      await sb.auth.signOut();
-      return;
-    }
-    localStorage.removeItem(LOCAL_SESSION_KEY);
+    localStorage.removeItem(SESSION_USER_KEY);
   },
 
   async checkInviteCode(code?: string): Promise<RegistrationCheckResult> {
-    const sb = getSupabaseClient();
-    if (sb) {
-      const { data, error } = await sb.rpc('check_registration_status', {
-        p_code: code?.trim() || null,
-      });
-      if (error) {
-        throw new Error(
-          'Não foi possível validar o convite no Supabase. Confirme se executou supabase/schema.sql.'
-        );
-      }
-      return {
-        canRegister: Boolean(data?.can_register),
-        isFirstAdmin: Boolean(data?.is_first_admin),
-        role: data?.role,
-        departmentId: data?.department_id ?? null,
-        departmentName: data?.department_name ?? null,
-        jobTitle: data?.job_title ?? '',
-        suggestedName: data?.suggested_name ?? null,
-        suggestedEmail: data?.suggested_email ?? null,
-        message: data?.message ?? '',
-      };
-    }
-
-    const db = readLocalDb();
+    const db = await readVault();
     if (db.profiles.length === 0) {
       return {
         canRegister: true,
@@ -262,42 +387,7 @@ export const dataService = {
       throw new Error('Preencha nome, e-mail válido e senha com pelo menos 6 caracteres.');
     }
 
-    const sb = getSupabaseClient();
-    if (sb) {
-      const check = await this.checkInviteCode(cleanCode);
-      if (!check.canRegister) {
-        throw new Error(check.message || 'Código de convite inválido.');
-      }
-
-      const { data, error } = await sb.auth.signUp({
-        email: cleanEmail,
-        password: params.password,
-        options: {
-          data: {
-            full_name: cleanName,
-            invite_code: cleanCode,
-          },
-        },
-      });
-
-      if (error) {
-        throw new Error(error.message);
-      }
-
-      if (!data.session) {
-        throw new Error(
-          'Conta criada! Caso a confirmação de e-mail esteja ativa no Supabase Auth, confirme seu e-mail (ou desative "Confirm email" em Authentication → Providers → Email para login imediato).'
-        );
-      }
-
-      const profile = await this.getCurrentUser();
-      if (!profile) {
-        throw new Error('Conta criada, faça login para continuar.');
-      }
-      return profile;
-    }
-
-    const db = readLocalDb();
+    const db = await readVault();
     if (db.profiles.some((p) => p.email.toLowerCase() === cleanEmail)) {
       throw new Error('Já existe um funcionário cadastrado com este e-mail.');
     }
@@ -328,6 +418,7 @@ export const dataService = {
       jobTitle = inv.jobTitle;
     }
 
+    const passwordHash = await hashUserPassword(cleanEmail, params.password);
     const newUser = {
       id: uid('user'),
       email: cleanEmail,
@@ -337,294 +428,82 @@ export const dataService = {
       jobTitle,
       active: true,
       createdAt: new Date().toISOString(),
-      passwordHash: params.password,
+      passwordHash,
     };
 
     db.profiles.push(newUser);
-    writeLocalDb(db);
-    localStorage.setItem(LOCAL_SESSION_KEY, newUser.id);
+    await writeVault(db);
+    localStorage.setItem(SESSION_USER_KEY, newUser.id);
     return stripPassword(newUser);
   },
 
   // ==========================================================================
-  // CARREGAMENTO COMPLETO DO ESTADO (SNAPSHOT)
+  // CARREGAMENTO DO SNAPSHOT
   // ==========================================================================
 
   async loadSnapshot(currentUser: UserProfile): Promise<AppSnapshot> {
-    const sb = getSupabaseClient();
-    if (!sb) {
-      const db = readLocalDb();
-      const isAdmin = currentUser.role === 'admin';
-
-      // Em modo funcionário, oculta o gabarito das questões e filtra cursos do setor
-      const visibleCourses = db.courses
-        .filter((c) => {
-          if (isAdmin) return true;
-          if (!c.published) return false;
-          if (c.isGeneral) return true;
-          return currentUser.departmentId ? c.departmentIds.includes(currentUser.departmentId) : false;
-        })
-        .map((c) => ({
-          ...c,
-          modules: [...c.modules]
-            .sort((a, b) => a.position - b.position)
-            .map((m) => ({
-              ...m,
-              lessons: [...m.lessons]
-                .sort((a, b) => a.position - b.position)
-                .map((l) => ({
-                  ...l,
-                  questions: [...l.questions]
-                    .sort((a, b) => a.position - b.position)
-                    .map((q) => {
-                      if (isAdmin) return q;
-                      const ownSub = db.questionSubmissions.find(
-                        (s) => s.userId === currentUser.id && s.questionId === q.id
-                      );
-                      const canSeeExplanation = Boolean(
-                        ownSub?.isCorrect || ownSub?.reviewStatus === 'approved'
-                      );
-                      return {
-                        ...q,
-                        correctOption: undefined,
-                        explanation: canSeeExplanation ? q.explanation : '',
-                      };
-                    }),
-                })),
-            })),
-        }));
-
-      return {
-        mode: 'local',
-        departments: [...db.departments].sort((a, b) => a.name.localeCompare(b.name)),
-        profiles: isAdmin
-          ? db.profiles.map(stripPassword)
-          : db.profiles.filter((p) => p.id === currentUser.id).map(stripPassword),
-        invites: isAdmin ? [...db.invites] : [],
-        courses: visibleCourses,
-        lessonProgress: isAdmin
-          ? [...db.lessonProgress]
-          : db.lessonProgress.filter((lp) => lp.userId === currentUser.id),
-        questionSubmissions: isAdmin
-          ? [...db.questionSubmissions]
-          : db.questionSubmissions.filter((qs) => qs.userId === currentUser.id),
-      };
-    }
-
-    // MODO SUPABASE CLOUD
+    const db = await readVault();
     const isAdmin = currentUser.role === 'admin';
+    const hasGhToken = await githubVault.hasToken();
 
-    const [
-      deptRes,
-      profRes,
-      invRes,
-      coursesRes,
-      cdRes,
-      modRes,
-      lesRes,
-      attRes,
-      progRes,
-      subRes,
-    ] = await Promise.all([
-      sb.from('departments').select('*').order('name'),
-      sb.from('profiles').select('*').order('created_at'),
-      isAdmin ? sb.from('invites').select('*').order('created_at', { ascending: false }) : Promise.resolve({ data: [] }),
-      sb.from('courses').select('*').order('created_at', { ascending: false }),
-      sb.from('course_departments').select('*'),
-      sb.from('modules').select('*').order('position'),
-      sb.from('lessons').select('*').order('position'),
-      sb.from('lesson_attachments').select('*').order('created_at'),
-      sb.from('lesson_progress').select('*'),
-      sb.from('question_submissions').select('*'),
-    ]);
-
-    const departments: Department[] = (deptRes.data || []).map((d: any) => ({
-      id: d.id,
-      name: d.name,
-      description: d.description || '',
-      color: d.color || 'cyan',
-      createdAt: d.created_at,
-    }));
-
-    const profiles: UserProfile[] = (profRes.data || []).map((p: any) => ({
-      id: p.id,
-      email: p.email,
-      fullName: p.full_name,
-      role: p.role as UserRole,
-      departmentId: p.department_id,
-      jobTitle: p.job_title || '',
-      active: p.active,
-      createdAt: p.created_at,
-    }));
-
-    const invites: Invite[] = (invRes.data || []).map((i: any) => ({
-      id: i.id,
-      code: i.code,
-      email: i.email,
-      fullName: i.full_name,
-      role: i.role as UserRole,
-      departmentId: i.department_id,
-      jobTitle: i.job_title || '',
-      maxUses: i.max_uses,
-      usesCount: i.uses_count,
-      active: i.active,
-      createdAt: i.created_at,
-    }));
-
-    // Questões: Admin lê direto da tabela; Aluno usa a função segura sem gabarito
-    const questionsByLesson = new Map<string, Question[]>();
-    const rawLessons = lesRes.data || [];
-
-    if (isAdmin) {
-      const { data: qData } = await sb.from('questions').select('*').order('position');
-      for (const q of qData || []) {
-        const mapped: Question = {
-          id: q.id,
-          lessonId: q.lesson_id,
-          type: q.type as QuestionType,
-          prompt: q.prompt,
-          options: Array.isArray(q.options) ? (q.options as QuestionOption[]) : [],
-          correctOption: q.correct_option ?? undefined,
-          explanation: q.explanation || '',
-          allowFileUpload: Boolean(q.allow_file_upload),
-          position: q.position ?? 0,
-        };
-        const arr = questionsByLesson.get(mapped.lessonId) || [];
-        arr.push(mapped);
-        questionsByLesson.set(mapped.lessonId, arr);
-      }
-    } else {
-      await Promise.all(
-        rawLessons.map(async (l: any) => {
-          const { data: qRows } = await sb.rpc('get_lesson_questions_for_student', {
-            p_lesson_id: l.id,
-          });
-          const arr: Question[] = (qRows || []).map((q: any) => ({
-            id: q.id,
-            lessonId: q.lesson_id,
-            type: q.type as QuestionType,
-            prompt: q.prompt,
-            options: Array.isArray(q.options) ? (q.options as QuestionOption[]) : [],
-            explanation: q.explanation || '',
-            allowFileUpload: Boolean(q.allow_file_upload),
-            position: q.position ?? 0,
-          }));
-          questionsByLesson.set(l.id, arr);
-        })
-      );
-    }
-
-    const attachmentsByLesson = new Map<string, LessonAttachment[]>();
-    for (const a of attRes.data || []) {
-      const item: LessonAttachment = {
-        id: a.id,
-        lessonId: a.lesson_id,
-        title: a.title,
-        fileUrl: a.file_url,
-        fileSize: a.file_size || '',
-      };
-      const arr = attachmentsByLesson.get(item.lessonId) || [];
-      arr.push(item);
-      attachmentsByLesson.set(item.lessonId, arr);
-    }
-
-    const lessonsByModule = new Map<string, Lesson[]>();
-    for (const l of rawLessons) {
-      const item: Lesson = {
-        id: l.id,
-        moduleId: l.module_id,
-        title: l.title,
-        summary: l.summary || '',
-        contentMarkdown: l.content_markdown || '',
-        videoUrl: l.video_url || '',
-        minPassingScore: l.min_passing_score ?? 70,
-        position: l.position ?? 0,
-        attachments: attachmentsByLesson.get(l.id) || [],
-        questions: questionsByLesson.get(l.id) || [],
-      };
-      const arr = lessonsByModule.get(item.moduleId) || [];
-      arr.push(item);
-      lessonsByModule.set(item.moduleId, arr);
-    }
-
-    const modulesByCourse = new Map<string, CourseModule[]>();
-    for (const m of modRes.data || []) {
-      const item: CourseModule = {
-        id: m.id,
-        courseId: m.course_id,
-        title: m.title,
-        description: m.description || '',
-        position: m.position ?? 0,
-        lessons: lessonsByModule.get(m.id) || [],
-      };
-      const arr = modulesByCourse.get(item.courseId) || [];
-      arr.push(item);
-      modulesByCourse.set(item.courseId, arr);
-    }
-
-    const deptsByCourse = new Map<string, string[]>();
-    for (const cd of cdRes.data || []) {
-      const arr = deptsByCourse.get(cd.course_id) || [];
-      arr.push(cd.department_id);
-      deptsByCourse.set(cd.course_id, arr);
-    }
-
-    const courses: Course[] = (coursesRes.data || []).map((c: any) => ({
-      id: c.id,
-      title: c.title,
-      description: c.description || '',
-      category: c.category || 'Treinamento Interno',
-      isGeneral: Boolean(c.is_general),
-      departmentIds: deptsByCourse.get(c.id) || [],
-      published: Boolean(c.published),
-      estimatedMinutes: c.estimated_minutes ?? 30,
-      createdAt: c.created_at,
-      modules: modulesByCourse.get(c.id) || [],
-    }));
-
-    const lessonProgress: LessonProgressRecord[] = (progRes.data || []).map((lp: any) => ({
-      id: lp.id,
-      userId: lp.user_id,
-      lessonId: lp.lesson_id,
-      contentCompleted: Boolean(lp.content_completed),
-      objectiveScore: lp.objective_score !== null ? Number(lp.objective_score) : null,
-      objectivePassed: Boolean(lp.objective_passed),
-      attemptsCount: lp.attempts_count ?? 0,
-      status: lp.status,
-      submittedAt: lp.submitted_at,
-      completedAt: lp.completed_at,
-      updatedAt: lp.updated_at,
-    }));
-
-    const questionSubmissions: QuestionSubmissionRecord[] = (subRes.data || []).map((qs: any) => ({
-      id: qs.id,
-      userId: qs.user_id,
-      lessonId: qs.lesson_id,
-      questionId: qs.question_id,
-      selectedOption: qs.selected_option,
-      essayText: qs.essay_text,
-      fileUrl: qs.file_url,
-      fileName: qs.file_name,
-      isCorrect: qs.is_correct,
-      reviewStatus: qs.review_status,
-      adminFeedback: qs.admin_feedback || '',
-      reviewedAt: qs.reviewed_at,
-      submittedAt: qs.submitted_at,
-    }));
+    const visibleCourses = db.courses
+      .filter((c) => {
+        if (isAdmin) return true;
+        if (!c.published) return false;
+        if (c.isGeneral) return true;
+        return currentUser.departmentId ? c.departmentIds.includes(currentUser.departmentId) : false;
+      })
+      .map((c) => ({
+        ...c,
+        modules: [...c.modules]
+          .sort((a, b) => a.position - b.position)
+          .map((m) => ({
+            ...m,
+            lessons: [...m.lessons]
+              .sort((a, b) => a.position - b.position)
+              .map((l) => ({
+                ...l,
+                questions: [...l.questions]
+                  .sort((a, b) => a.position - b.position)
+                  .map((q) => {
+                    if (isAdmin) return q;
+                    const ownSub = db.questionSubmissions.find(
+                      (s) => s.userId === currentUser.id && s.questionId === q.id
+                    );
+                    const canSeeExplanation = Boolean(
+                      ownSub?.isCorrect || ownSub?.reviewStatus === 'approved'
+                    );
+                    return {
+                      ...q,
+                      correctOption: undefined,
+                      explanation: canSeeExplanation ? q.explanation : '',
+                    };
+                  }),
+              })),
+          })),
+      }));
 
     return {
-      mode: 'supabase',
-      departments,
-      profiles,
-      invites,
-      courses,
-      lessonProgress,
-      questionSubmissions,
+      vaultRevision: db.vaultRevision || 1,
+      lastSyncedAt: localStorage.getItem(LAST_SYNC_KEY),
+      githubTokenConfigured: hasGhToken,
+      departments: [...db.departments].sort((a, b) => a.name.localeCompare(b.name)),
+      profiles: isAdmin
+        ? db.profiles.map(stripPassword)
+        : db.profiles.filter((p) => p.id === currentUser.id).map(stripPassword),
+      invites: isAdmin ? [...db.invites] : [],
+      courses: visibleCourses,
+      lessonProgress: isAdmin
+        ? [...db.lessonProgress]
+        : db.lessonProgress.filter((lp) => lp.userId === currentUser.id),
+      questionSubmissions: isAdmin
+        ? [...db.questionSubmissions]
+        : db.questionSubmissions.filter((qs) => qs.userId === currentUser.id),
     };
   },
 
   // ==========================================================================
-  // ADMIN: SETORES
+  // ADMIN: SETORES, CONVITES E FUNCIONÁRIOS
   // ==========================================================================
 
   async saveDepartment(dept: {
@@ -633,26 +512,7 @@ export const dataService = {
     description: string;
     color: string;
   }): Promise<void> {
-    const sb = getSupabaseClient();
-    if (sb) {
-      if (dept.id) {
-        const { error } = await sb
-          .from('departments')
-          .update({ name: dept.name.trim(), description: dept.description.trim(), color: dept.color })
-          .eq('id', dept.id);
-        if (error) throw new Error(error.message);
-      } else {
-        const { error } = await sb.from('departments').insert({
-          name: dept.name.trim(),
-          description: dept.description.trim(),
-          color: dept.color,
-        });
-        if (error) throw new Error(error.message);
-      }
-      return;
-    }
-
-    const db = readLocalDb();
+    const db = await readVault();
     if (dept.id) {
       const idx = db.departments.findIndex((d) => d.id === dept.id);
       if (idx >= 0) {
@@ -672,29 +532,19 @@ export const dataService = {
         createdAt: new Date().toISOString(),
       });
     }
-    writeLocalDb(db);
+    await writeVault(db);
   },
 
   async deleteDepartment(id: string): Promise<void> {
-    const sb = getSupabaseClient();
-    if (sb) {
-      const { error } = await sb.from('departments').delete().eq('id', id);
-      if (error) throw new Error(error.message);
-      return;
-    }
-    const db = readLocalDb();
+    const db = await readVault();
     db.departments = db.departments.filter((d) => d.id !== id);
     db.profiles = db.profiles.map((p) => (p.departmentId === id ? { ...p, departmentId: null } : p));
     db.courses = db.courses.map((c) => ({
       ...c,
       departmentIds: c.departmentIds.filter((dId) => dId !== id),
     }));
-    writeLocalDb(db);
+    await writeVault(db);
   },
-
-  // ==========================================================================
-  // ADMIN: CONVITES E FUNCIONÁRIOS
-  // ==========================================================================
 
   async createInvite(params: {
     code?: string;
@@ -706,41 +556,7 @@ export const dataService = {
     maxUses: number;
   }): Promise<Invite> {
     const code = (params.code?.trim() || generateInviteCode()).toUpperCase();
-    const sb = getSupabaseClient();
-
-    if (sb) {
-      const { data, error } = await sb
-        .from('invites')
-        .insert({
-          code,
-          email: params.email?.trim() || null,
-          full_name: params.fullName?.trim() || null,
-          role: params.role,
-          department_id: params.departmentId || null,
-          job_title: params.jobTitle.trim(),
-          max_uses: Math.max(1, params.maxUses),
-          active: true,
-        })
-        .select('*')
-        .single();
-
-      if (error) throw new Error(error.message);
-      return {
-        id: data.id,
-        code: data.code,
-        email: data.email,
-        fullName: data.full_name,
-        role: data.role as UserRole,
-        departmentId: data.department_id,
-        jobTitle: data.job_title || '',
-        maxUses: data.max_uses,
-        usesCount: data.uses_count,
-        active: data.active,
-        createdAt: data.created_at,
-      };
-    }
-
-    const db = readLocalDb();
+    const db = await readVault();
     const inv: Invite = {
       id: uid('inv'),
       code,
@@ -755,11 +571,11 @@ export const dataService = {
       createdAt: new Date().toISOString(),
     };
     db.invites.unshift(inv);
-    writeLocalDb(db);
+    await writeVault(db);
     return inv;
   },
 
-  async createLocalEmployeeDirect(params: {
+  async createEmployeeDirect(params: {
     email: string;
     password: string;
     fullName: string;
@@ -767,15 +583,12 @@ export const dataService = {
     departmentId: string | null;
     jobTitle: string;
   }): Promise<void> {
-    const sb = getSupabaseClient();
-    if (sb) {
-      throw new Error('No modo Supabase, gere o convite nominal para o funcionário criar sua senha com segurança.');
-    }
-    const db = readLocalDb();
+    const db = await readVault();
     const cleanEmail = params.email.trim().toLowerCase();
     if (db.profiles.some((p) => p.email.toLowerCase() === cleanEmail)) {
-      throw new Error('Já existe um usuário com este e-mail.');
+      throw new Error('Já existe um funcionário com este e-mail.');
     }
+    const passwordHash = await hashUserPassword(cleanEmail, params.password);
     db.profiles.push({
       id: uid('user'),
       email: cleanEmail,
@@ -785,22 +598,16 @@ export const dataService = {
       jobTitle: params.jobTitle.trim(),
       active: true,
       createdAt: new Date().toISOString(),
-      passwordHash: params.password,
+      passwordHash,
     });
-    writeLocalDb(db);
+    await writeVault(db);
   },
 
   async toggleInvite(id: string, active: boolean): Promise<void> {
-    const sb = getSupabaseClient();
-    if (sb) {
-      const { error } = await sb.from('invites').update({ active }).eq('id', id);
-      if (error) throw new Error(error.message);
-      return;
-    }
-    const db = readLocalDb();
+    const db = await readVault();
     const inv = db.invites.find((i) => i.id === id);
     if (inv) inv.active = active;
-    writeLocalDb(db);
+    await writeVault(db);
   },
 
   async updateProfile(
@@ -813,21 +620,7 @@ export const dataService = {
       active?: boolean;
     }
   ): Promise<void> {
-    const sb = getSupabaseClient();
-    if (sb) {
-      const payload: Record<string, any> = {};
-      if (patch.fullName !== undefined) payload.full_name = patch.fullName.trim();
-      if (patch.role !== undefined) payload.role = patch.role;
-      if (patch.departmentId !== undefined) payload.department_id = patch.departmentId;
-      if (patch.jobTitle !== undefined) payload.job_title = patch.jobTitle.trim();
-      if (patch.active !== undefined) payload.active = patch.active;
-
-      const { error } = await sb.from('profiles').update(payload).eq('id', userId);
-      if (error) throw new Error(error.message);
-      return;
-    }
-
-    const db = readLocalDb();
+    const db = await readVault();
     const prof = db.profiles.find((p) => p.id === userId);
     if (prof) {
       if (patch.fullName !== undefined) prof.fullName = patch.fullName.trim();
@@ -835,7 +628,7 @@ export const dataService = {
       if (patch.departmentId !== undefined) prof.departmentId = patch.departmentId;
       if (patch.jobTitle !== undefined) prof.jobTitle = patch.jobTitle.trim();
       if (patch.active !== undefined) prof.active = patch.active;
-      writeLocalDb(db);
+      await writeVault(db);
     }
   },
 
@@ -853,53 +646,7 @@ export const dataService = {
     published: boolean;
     estimatedMinutes: number;
   }): Promise<string> {
-    const sb = getSupabaseClient();
-    if (sb) {
-      let courseId = course.id;
-      if (courseId) {
-        const { error } = await sb
-          .from('courses')
-          .update({
-            title: course.title.trim(),
-            description: course.description.trim(),
-            category: course.category.trim() || 'Treinamento Interno',
-            is_general: course.isGeneral,
-            published: course.published,
-            estimated_minutes: course.estimatedMinutes,
-          })
-          .eq('id', courseId);
-        if (error) throw new Error(error.message);
-      } else {
-        const { data, error } = await sb
-          .from('courses')
-          .insert({
-            title: course.title.trim(),
-            description: course.description.trim(),
-            category: course.category.trim() || 'Treinamento Interno',
-            is_general: course.isGeneral,
-            published: course.published,
-            estimated_minutes: course.estimatedMinutes,
-          })
-          .select('id')
-          .single();
-        if (error) throw new Error(error.message);
-        courseId = data.id;
-      }
-
-      await sb.from('course_departments').delete().eq('course_id', courseId!);
-      if (!course.isGeneral && course.departmentIds.length > 0) {
-        const rows = course.departmentIds.map((deptId) => ({
-          course_id: courseId!,
-          department_id: deptId,
-        }));
-        const { error: cdErr } = await sb.from('course_departments').insert(rows);
-        if (cdErr) throw new Error(cdErr.message);
-      }
-
-      return courseId!;
-    }
-
-    const db = readLocalDb();
+    const db = await readVault();
     if (course.id) {
       const existing = db.courses.find((c) => c.id === course.id);
       if (existing) {
@@ -911,7 +658,7 @@ export const dataService = {
         existing.published = course.published;
         existing.estimatedMinutes = course.estimatedMinutes;
       }
-      writeLocalDb(db);
+      await writeVault(db);
       return course.id;
     }
 
@@ -928,24 +675,18 @@ export const dataService = {
       createdAt: new Date().toISOString(),
       modules: [],
     });
-    writeLocalDb(db);
+    await writeVault(db);
     return newId;
   },
 
   async deleteCourse(courseId: string): Promise<void> {
-    const sb = getSupabaseClient();
-    if (sb) {
-      const { error } = await sb.from('courses').delete().eq('id', courseId);
-      if (error) throw new Error(error.message);
-      return;
-    }
-    const db = readLocalDb();
+    const db = await readVault();
     const target = db.courses.find((c) => c.id === courseId);
     const lessonIds = new Set(target?.modules.flatMap((m) => m.lessons.map((l) => l.id)) || []);
     db.courses = db.courses.filter((c) => c.id !== courseId);
     db.lessonProgress = db.lessonProgress.filter((lp) => !lessonIds.has(lp.lessonId));
     db.questionSubmissions = db.questionSubmissions.filter((qs) => !lessonIds.has(qs.lessonId));
-    writeLocalDb(db);
+    await writeVault(db);
   },
 
   async saveModule(mod: {
@@ -955,35 +696,7 @@ export const dataService = {
     description: string;
     position: number;
   }): Promise<string> {
-    const sb = getSupabaseClient();
-    if (sb) {
-      if (mod.id) {
-        const { error } = await sb
-          .from('modules')
-          .update({
-            title: mod.title.trim(),
-            description: mod.description.trim(),
-            position: mod.position,
-          })
-          .eq('id', mod.id);
-        if (error) throw new Error(error.message);
-        return mod.id;
-      }
-      const { data, error } = await sb
-        .from('modules')
-        .insert({
-          course_id: mod.courseId,
-          title: mod.title.trim(),
-          description: mod.description.trim(),
-          position: mod.position,
-        })
-        .select('id')
-        .single();
-      if (error) throw new Error(error.message);
-      return data.id;
-    }
-
-    const db = readLocalDb();
+    const db = await readVault();
     const course = db.courses.find((c) => c.id === mod.courseId);
     if (!course) throw new Error('Curso não encontrado.');
 
@@ -994,7 +707,7 @@ export const dataService = {
         existing.description = mod.description.trim();
         existing.position = mod.position;
       }
-      writeLocalDb(db);
+      await writeVault(db);
       return mod.id;
     }
 
@@ -1007,18 +720,12 @@ export const dataService = {
       position: mod.position,
       lessons: [],
     });
-    writeLocalDb(db);
+    await writeVault(db);
     return newId;
   },
 
   async deleteModule(moduleId: string): Promise<void> {
-    const sb = getSupabaseClient();
-    if (sb) {
-      const { error } = await sb.from('modules').delete().eq('id', moduleId);
-      if (error) throw new Error(error.message);
-      return;
-    }
-    const db = readLocalDb();
+    const db = await readVault();
     for (const c of db.courses) {
       const target = c.modules.find((m) => m.id === moduleId);
       if (target) {
@@ -1028,7 +735,7 @@ export const dataService = {
         db.questionSubmissions = db.questionSubmissions.filter((qs) => !lessonIds.has(qs.lessonId));
       }
     }
-    writeLocalDb(db);
+    await writeVault(db);
   },
 
   async saveLesson(lesson: {
@@ -1041,41 +748,7 @@ export const dataService = {
     minPassingScore: number;
     position: number;
   }): Promise<string> {
-    const sb = getSupabaseClient();
-    if (sb) {
-      if (lesson.id) {
-        const { error } = await sb
-          .from('lessons')
-          .update({
-            title: lesson.title.trim(),
-            summary: lesson.summary.trim(),
-            content_markdown: lesson.contentMarkdown,
-            video_url: lesson.videoUrl.trim(),
-            min_passing_score: lesson.minPassingScore,
-            position: lesson.position,
-          })
-          .eq('id', lesson.id);
-        if (error) throw new Error(error.message);
-        return lesson.id;
-      }
-      const { data, error } = await sb
-        .from('lessons')
-        .insert({
-          module_id: lesson.moduleId,
-          title: lesson.title.trim(),
-          summary: lesson.summary.trim(),
-          content_markdown: lesson.contentMarkdown,
-          video_url: lesson.videoUrl.trim(),
-          min_passing_score: lesson.minPassingScore,
-          position: lesson.position,
-        })
-        .select('id')
-        .single();
-      if (error) throw new Error(error.message);
-      return data.id;
-    }
-
-    const db = readLocalDb();
+    const db = await readVault();
     for (const c of db.courses) {
       const mod = c.modules.find((m) => m.id === lesson.moduleId);
       if (mod) {
@@ -1089,7 +762,7 @@ export const dataService = {
             existing.minPassingScore = lesson.minPassingScore;
             existing.position = lesson.position;
           }
-          writeLocalDb(db);
+          await writeVault(db);
           return lesson.id;
         }
         const newId = uid('les');
@@ -1105,7 +778,7 @@ export const dataService = {
           attachments: [],
           questions: [],
         });
-        writeLocalDb(db);
+        await writeVault(db);
         return newId;
       }
     }
@@ -1113,13 +786,7 @@ export const dataService = {
   },
 
   async deleteLesson(lessonId: string): Promise<void> {
-    const sb = getSupabaseClient();
-    if (sb) {
-      const { error } = await sb.from('lessons').delete().eq('id', lessonId);
-      if (error) throw new Error(error.message);
-      return;
-    }
-    const db = readLocalDb();
+    const db = await readVault();
     for (const c of db.courses) {
       for (const m of c.modules) {
         m.lessons = m.lessons.filter((l) => l.id !== lessonId);
@@ -1127,7 +794,7 @@ export const dataService = {
     }
     db.lessonProgress = db.lessonProgress.filter((lp) => lp.lessonId !== lessonId);
     db.questionSubmissions = db.questionSubmissions.filter((qs) => qs.lessonId !== lessonId);
-    writeLocalDb(db);
+    await writeVault(db);
   },
 
   async addLessonAttachment(params: {
@@ -1139,44 +806,19 @@ export const dataService = {
     let fileUrl = (params.externalUrl || '').trim();
     let fileSize = '';
 
-    const sb = getSupabaseClient();
     if (params.file) {
       fileSize = formatFileSize(params.file.size);
-      if (sb) {
-        const safeName = params.file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-        const path = `${params.lessonId}/${Date.now()}_${safeName}`;
-        const { error: upErr } = await sb.storage
-          .from('course-materials')
-          .upload(path, params.file, { upsert: true });
-        if (upErr) throw new Error(`Erro no upload do anexo: ${upErr.message}`);
-        const { data } = sb.storage.from('course-materials').getPublicUrl(path);
-        fileUrl = data.publicUrl;
-      } else {
-        if (params.file.size > 2.5 * 1024 * 1024) {
-          throw new Error(
-            'No modo local (sem Supabase conectado), use arquivos de até 2,5 MB ou cole um link externo (Drive/PDF).'
-          );
-        }
-        fileUrl = await fileToDataUrl(params.file);
+      if (params.file.size > 3 * 1024 * 1024) {
+        throw new Error('Para anexos acima de 3 MB no GitHub Pages, utilize um link externo (Google Drive / PDF) ou arquivo compacto.');
       }
+      fileUrl = await fileToDataUrl(params.file);
     }
 
     if (!fileUrl) {
       throw new Error('Selecione um arquivo PDF/anexo ou informe um link válido.');
     }
 
-    if (sb) {
-      const { error } = await sb.from('lesson_attachments').insert({
-        lesson_id: params.lessonId,
-        title: params.title.trim() || params.file?.name || 'Documento Anexo',
-        file_url: fileUrl,
-        file_size: fileSize,
-      });
-      if (error) throw new Error(error.message);
-      return;
-    }
-
-    const db = readLocalDb();
+    const db = await readVault();
     for (const c of db.courses) {
       for (const m of c.modules) {
         const lesson = m.lessons.find((l) => l.id === params.lessonId);
@@ -1188,7 +830,7 @@ export const dataService = {
             fileUrl,
             fileSize,
           });
-          writeLocalDb(db);
+          await writeVault(db);
           return;
         }
       }
@@ -1196,13 +838,7 @@ export const dataService = {
   },
 
   async deleteLessonAttachment(attachmentId: string): Promise<void> {
-    const sb = getSupabaseClient();
-    if (sb) {
-      const { error } = await sb.from('lesson_attachments').delete().eq('id', attachmentId);
-      if (error) throw new Error(error.message);
-      return;
-    }
-    const db = readLocalDb();
+    const db = await readVault();
     for (const c of db.courses) {
       for (const m of c.modules) {
         for (const l of m.lessons) {
@@ -1210,7 +846,7 @@ export const dataService = {
         }
       }
     }
-    writeLocalDb(db);
+    await writeVault(db);
   },
 
   async saveQuestion(question: {
@@ -1234,31 +870,7 @@ export const dataService = {
           ? question.options
           : [];
 
-    const sb = getSupabaseClient();
-    if (sb) {
-      const payload = {
-        lesson_id: question.lessonId,
-        type: question.type,
-        prompt: question.prompt.trim(),
-        options: normalizedOptions,
-        correct_option: question.type === 'essay' ? null : question.correctOption || null,
-        explanation: question.explanation.trim(),
-        allow_file_upload: question.type === 'essay' ? question.allowFileUpload : false,
-        position: question.position,
-      };
-
-      if (question.id) {
-        const { error } = await sb.from('questions').update(payload).eq('id', question.id);
-        if (error) throw new Error(error.message);
-        return question.id;
-      }
-
-      const { data, error } = await sb.from('questions').insert(payload).select('id').single();
-      if (error) throw new Error(error.message);
-      return data.id;
-    }
-
-    const db = readLocalDb();
+    const db = await readVault();
     for (const c of db.courses) {
       for (const m of c.modules) {
         const lesson = m.lessons.find((l) => l.id === question.lessonId);
@@ -1274,7 +886,7 @@ export const dataService = {
               existing.allowFileUpload = question.type === 'essay' ? question.allowFileUpload : false;
               existing.position = question.position;
             }
-            writeLocalDb(db);
+            await writeVault(db);
             return question.id;
           }
 
@@ -1290,7 +902,7 @@ export const dataService = {
             allowFileUpload: question.type === 'essay' ? question.allowFileUpload : false,
             position: question.position,
           });
-          writeLocalDb(db);
+          await writeVault(db);
           return newId;
         }
       }
@@ -1299,13 +911,7 @@ export const dataService = {
   },
 
   async deleteQuestion(questionId: string): Promise<void> {
-    const sb = getSupabaseClient();
-    if (sb) {
-      const { error } = await sb.from('questions').delete().eq('id', questionId);
-      if (error) throw new Error(error.message);
-      return;
-    }
-    const db = readLocalDb();
+    const db = await readVault();
     for (const c of db.courses) {
       for (const m of c.modules) {
         for (const l of m.lessons) {
@@ -1314,7 +920,7 @@ export const dataService = {
       }
     }
     db.questionSubmissions = db.questionSubmissions.filter((qs) => qs.questionId !== questionId);
-    writeLocalDb(db);
+    await writeVault(db);
   },
 
   // ==========================================================================
@@ -1323,27 +929,7 @@ export const dataService = {
 
   async markContentOnlyLessonComplete(userId: string, lessonId: string): Promise<void> {
     const now = new Date().toISOString();
-    const sb = getSupabaseClient();
-    if (sb) {
-      const { error } = await sb.from('lesson_progress').upsert(
-        {
-          user_id: userId,
-          lesson_id: lessonId,
-          content_completed: true,
-          objective_passed: true,
-          attempts_count: 1,
-          status: 'completed',
-          submitted_at: now,
-          completed_at: now,
-          updated_at: now,
-        },
-        { onConflict: 'user_id,lesson_id' }
-      );
-      if (error) throw new Error(error.message);
-      return;
-    }
-
-    const db = readLocalDb();
+    const db = await readVault();
     const existing = db.lessonProgress.find(
       (lp) => lp.userId === userId && lp.lessonId === lessonId
     );
@@ -1368,32 +954,37 @@ export const dataService = {
         updatedAt: now,
       });
     }
-    writeLocalDb(db);
+    await writeVault(db);
+    await this.tryAutoPushEmployeeProgress(userId);
   },
 
   async uploadActivityFile(
-    userId: string,
-    lessonId: string,
-    questionId: string,
+    _userId: string,
+    _lessonId: string,
+    _questionId: string,
     file: File
   ): Promise<{ fileUrl: string; fileName: string }> {
-    const sb = getSupabaseClient();
-    if (sb) {
-      const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-      const path = `${userId}/${lessonId}/${questionId}_${Date.now()}_${safeName}`;
-      const { error } = await sb.storage
-        .from('activity-submissions')
-        .upload(path, file, { upsert: true });
-      if (error) throw new Error(`Erro ao enviar arquivo: ${error.message}`);
-      const { data } = sb.storage.from('activity-submissions').getPublicUrl(path);
-      return { fileUrl: data.publicUrl, fileName: file.name };
-    }
-
-    if (file.size > 2 * 1024 * 1024) {
-      throw new Error('No modo local de demonstração, envie arquivos de até 2 MB.');
+    if (file.size > 2.5 * 1024 * 1024) {
+      throw new Error('Envie arquivos de até 2,5 MB para embutir no pacote criptografado.');
     }
     const dataUrl = await fileToDataUrl(file);
     return { fileUrl: dataUrl, fileName: file.name };
+  },
+
+  async tryAutoPushEmployeeProgress(userId: string): Promise<void> {
+    if (!(await githubVault.hasToken())) return;
+    const db = await readVault();
+    const prof = db.profiles.find((p) => p.id === userId);
+    if (!prof) return;
+
+    const packet: EmployeeSyncPacket = {
+      kind: 'entrelinks_employee_progress_v1',
+      exportedAt: new Date().toISOString(),
+      profile: stripPassword(prof),
+      lessonProgress: db.lessonProgress.filter((lp) => lp.userId === userId),
+      questionSubmissions: db.questionSubmissions.filter((qs) => qs.userId === userId),
+    };
+    await githubVault.pushEmployeeSubmissionToGitHub(packet).catch(() => {});
   },
 
   async submitLessonBatch(
@@ -1401,17 +992,7 @@ export const dataService = {
     lessonId: string,
     answers: LessonDraftAnswers
   ): Promise<BatchSubmissionOutcome> {
-    const sb = getSupabaseClient();
-    if (sb) {
-      const { data, error } = await sb.rpc('submit_lesson_batch', {
-        p_lesson_id: lessonId,
-        p_answers: answers,
-      });
-      if (error) throw new Error(error.message);
-      return data as BatchSubmissionOutcome;
-    }
-
-    const db = readLocalDb();
+    const db = await readVault();
     let targetLesson: Lesson | undefined;
     for (const c of db.courses) {
       for (const m of c.modules) {
@@ -1466,7 +1047,6 @@ export const dataService = {
           type: q.type,
           isCorrect,
           reviewStatus: 'auto_graded',
-          // Não vaza explicação/gabarito nas erradas durante tentativa
           explanation: isCorrect ? q.explanation : '',
         });
       } else {
@@ -1560,7 +1140,8 @@ export const dataService = {
       });
     }
 
-    writeLocalDb(db);
+    await writeVault(db);
+    await this.tryAutoPushEmployeeProgress(userId);
 
     return {
       objectiveTotal,
@@ -1584,18 +1165,7 @@ export const dataService = {
     decision: 'approved' | 'revision_requested',
     feedback: string
   ): Promise<void> {
-    const sb = getSupabaseClient();
-    if (sb) {
-      const { error } = await sb.rpc('review_essay_submission', {
-        p_submission_id: submissionId,
-        p_decision: decision,
-        p_feedback: feedback.trim(),
-      });
-      if (error) throw new Error(error.message);
-      return;
-    }
-
-    const db = readLocalDb();
+    const db = await readVault();
     const sub = db.questionSubmissions.find((s) => s.id === submissionId);
     if (!sub) throw new Error('Submissão não encontrada.');
 
@@ -1631,6 +1201,6 @@ export const dataService = {
       prog.updatedAt = now;
     }
 
-    writeLocalDb(db);
+    await writeVault(db);
   },
 };

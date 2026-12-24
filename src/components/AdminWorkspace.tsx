@@ -293,8 +293,8 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
     e.preventDefault();
     setTeamBusy(true);
     try {
-      if (inviteMode === 'direct' && snapshot.mode === 'local') {
-        await dataService.createLocalEmployeeDirect({
+      if (inviteMode === 'direct') {
+        await dataService.createEmployeeDirect({
           email: invEmail,
           password: invPassword,
           fullName: invName,
@@ -958,28 +958,26 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                   <UserPlus className="h-4 w-4 text-cyan-400" />
                   Convidar ou Cadastrar Funcionário
                 </h3>
-                {snapshot.mode === 'local' && (
-                  <div className="flex rounded-lg bg-slate-950 p-0.5 border border-slate-800 text-[11px]">
-                    <button
-                      type="button"
-                      onClick={() => setInviteMode('invite')}
-                      className={`rounded-md px-2 py-1 font-medium ${
-                        inviteMode === 'invite' ? 'bg-slate-800 text-white' : 'text-slate-400'
-                      }`}
-                    >
-                      Link Convite
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setInviteMode('direct')}
-                      className={`rounded-md px-2 py-1 font-medium ${
-                        inviteMode === 'direct' ? 'bg-slate-800 text-white' : 'text-slate-400'
-                      }`}
-                    >
-                      Direto
-                    </button>
-                  </div>
-                )}
+                <div className="flex rounded-lg bg-slate-950 p-0.5 border border-slate-800 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setInviteMode('invite')}
+                    className={`rounded-md px-2 py-1 font-medium ${
+                      inviteMode === 'invite' ? 'bg-slate-800 text-white' : 'text-slate-400'
+                    }`}
+                  >
+                    Link Convite
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setInviteMode('direct')}
+                    className={`rounded-md px-2 py-1 font-medium ${
+                      inviteMode === 'direct' ? 'bg-slate-800 text-white' : 'text-slate-400'
+                    }`}
+                  >
+                    Cadastro Direto
+                  </button>
+                </div>
               </div>
 
               <form onSubmit={handleCreateInviteOrUser} className="space-y-3">
@@ -1054,7 +1052,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                     </select>
                   </div>
 
-                  {inviteMode === 'direct' && snapshot.mode === 'local' ? (
+                  {inviteMode === 'direct' ? (
                     <div>
                       <label className="block text-[11px] text-slate-400 mb-1">
                         Senha inicial
@@ -1090,8 +1088,8 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                   disabled={teamBusy}
                   className="w-full rounded-xl bg-cyan-500 py-2.5 text-xs font-semibold text-slate-950 hover:bg-cyan-400 transition"
                 >
-                  {inviteMode === 'direct' && snapshot.mode === 'local'
-                    ? 'Criar Conta Diretamente'
+                  {inviteMode === 'direct'
+                    ? 'Criar Conta no Cofre Criptografado'
                     : 'Gerar Código e Copiar Link de Convite'}
                 </button>
               </form>

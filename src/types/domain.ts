@@ -67,7 +67,6 @@ export interface Question {
   type: QuestionType;
   prompt: string;
   options: QuestionOption[];
-  /** Present only for Admins (hidden from employee client payloads in Supabase) */
   correctOption?: string;
   explanation: string;
   allowFileUpload: boolean;
@@ -181,8 +180,18 @@ export interface RegistrationCheckResult {
   message?: string;
 }
 
+export interface EmployeeSyncPacket {
+  kind: 'entrelinks_employee_progress_v1';
+  exportedAt: string;
+  profile: UserProfile;
+  lessonProgress: LessonProgressRecord[];
+  questionSubmissions: QuestionSubmissionRecord[];
+}
+
 export interface AppSnapshot {
-  mode: 'supabase' | 'local';
+  vaultRevision: number;
+  lastSyncedAt: string | null;
+  githubTokenConfigured: boolean;
   departments: Department[];
   profiles: UserProfile[];
   invites: Invite[];

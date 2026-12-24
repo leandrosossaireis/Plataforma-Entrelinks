@@ -1,40 +1,25 @@
-# Entrelinks Academy — Plataforma Corporativa de Ensino
+# Entrelinks Academy — Plataforma Corporativa 100% GitHub (JS Criptografado AES-256-GCM)
 
-Plataforma interna de treinamentos corporativos da **Entrelinks**, construída em **React + TypeScript + Vite + Tailwind CSS (Dark Mode)** com deploy estático automatizado no **GitHub Pages** e sincronização em tempo real via **Supabase (PostgreSQL + Auth + Storage)**.
+Plataforma interna de treinamentos corporativos da **Entrelinks**, hospedada e operada **100% no GitHub Pages** sem nenhum banco de dados externo.
 
-## Funcionalidades Principais
+## Arquitetura 100% GitHub + Cofre Criptografado
 
-- **Dois Perfis Integrados:**
-  - **Funcionário (Aluno):** Catálogo direcionado ao seu setor + cursos gerais, player de aulas com vídeo embarcado (YouTube, Vimeo, Loom, Google Drive), textos formatados, download de PDFs/anexos, formulário de envio único por aula com rascunho automático e barras de progresso por questão/atividade, conteúdo e curso.
-  - **Painel Admin Completo:** Criação e edição de Cursos → Módulos → Conteúdos/Aulas → Questões (Múltipla Escolha, Verdadeiro/Falso e Dissertativas/Práticas com upload), gestão de Setores, geração de links/códigos de convite, fila de correção de dissertativas com feedback e exportação de relatórios em **CSV (compatível com Excel)**.
-- **Segurança de Gabarito no Supabase:** As respostas corretas das questões objetivas ficam protegidas por RLS no PostgreSQL e a correção do lote ocorre no banco via RPC (`submit_lesson_batch`), sem expor o gabarito no navegador do aluno.
-- **Modo Local Instantâneo:** Enquanto as chaves do Supabase não forem configuradas, a plataforma funciona imediatamente em modo local persistente para testes e homologação.
+- **Cofre Criptografado (`public/data/entrelinks.vault`):** Todos os cursos, módulos, aulas, questões, gabaritos, setores, convites e hashes de senha (`SHA-256` com salt) ficam cifrados com **AES-256-GCM (`PBKDF2` 100.000 iterações via Web Crypto API)** no envelope `ELK1.<base64>`.
+- **Zero Serviços Externos:** Funciona direto em `https://leandrosossaireis.github.io/Plataforma-Entrelinks/`.
+- **Publicação Direta pelo Painel Admin (1 Clique):**
+  - No botão **Sincronizar GitHub**, o Admin pode colar um *Fine-Grained Personal Access Token* do GitHub (permissão *Contents: Read and Write* no repositório `Plataforma-Entrelinks`, salvo criptografado apenas no navegador do Admin) e clicar em **Publicar Alterações no GitHub Agora** para atualizar `public/data/entrelinks.vault` direto no branch `main`.
+  - Também permite baixar `entrelinks.vault` manualmente e importar pacotes `.elk` assinados dos funcionários (por arquivo ou código `ELK1...` copiado).
 
----
+## Acessos Iniciais do Cofre
 
-## Como Conectar o Supabase Gratuito (2 minutos)
-
-1. Crie um projeto gratuito em [supabase.com](https://supabase.com).
-2. No painel do Supabase, abra **SQL Editor → New Query**, cole todo o conteúdo de [`supabase/schema.sql`](./supabase/schema.sql) e clique em **Run**.
-3. *(Recomendado para uso interno)* Em **Authentication → Providers → Email**, desative **Confirm email** para que os funcionários convidados entrem imediatamente ao ativar o convite.
-4. Em **Project Settings → API**, copie a **Project URL** e a chave pública **`anon` / `publishable`**.
-5. No seu repositório do GitHub (`Plataforma-Entrelinks`), acesse **Settings → Secrets and variables → Actions → New repository secret** e crie:
-   - `VITE_SUPABASE_URL`
-   - `VITE_SUPABASE_ANON_KEY`
-6. Em **Settings → Pages**, em *Build and deployment → Source*, selecione **GitHub Actions**.
-7. O primeiro usuário que se cadastrar na aba **Ativar Convite** com o banco limpo torna-se automaticamente o **Administrador Geral**.
-
----
+- **Admin Geral:** `admin@entrelinks.com.br` / senha: `admin123`
+- **Funcionário (Comercial):** `lucas@entrelinks.com.br` / senha: `123456`
+- **Funcionária (Suporte):** `mariana@entrelinks.com.br` / senha: `123456`
+- **Código de Convite Ativo:** `ENTRELINKS-2026`
 
 ## Desenvolvimento Local
 
 ```bash
 npm install
-npm run dev
-```
-
-Para gerar o pacote estático de produção:
-
-```bash
 npm run build
 ```
